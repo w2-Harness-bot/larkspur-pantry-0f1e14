@@ -10,18 +10,18 @@ from runtime_lib import BoundedExtractor
 # Workflow state, deadlines, money, approvals, settlement, reporting and lifecycle
 # are never inferred from ticket text. These signals cannot clear any policy gate.
 _INTENTS = {
-    "skip": r"\b(?:skip(?:ping)?|miss out on|sit out|go without|don['’]t (?:send|deliver)(?: me| us)? (?:a|the|my|our) box (?:this|next)\b)\b",
-    "pause": r"\b(?:paus(?:e|ing)|suspend|put\b[^.!?\n]{0,55}\bon hold|hold\b[^.!?\n]{0,30}\b(?:deliveries|subscription|boxes)|take a break\b[^.!?\n]{0,30}\b(?:until|from))\b",
-    "cancel": r"\b(?:cancel(?:lation|ling|ing)?|unsubscribe|end (?:my|our|the) (?:subscription|service)|stop (?:my |our |the )?(?:subscription|deliveries|service)|stop sending\b[^.!?\n]{0,35}\bboxes)\b",
+    "skip": r"\b(?:skip(?:ping)?|miss out on|sit out|go without|(?:don['’]t|do not) (?:send|deliver)(?: me| us)? (?:a|the|my|our) box (?:this|next)|no box (?:this|next) week)\b",
+    "pause": r"\b(?:paus(?:e|ing)|suspend|put\b[^.!?\n]{0,55}\bon hold|hold\b[^.!?\n]{0,30}\b(?:deliveries|subscription|boxes)|take a break\b[^.!?\n]{0,30}\b(?:until|from)|stop\b[^.!?\n]{0,65}\b(?:temporarily|until|till))\b",
+    "cancel": r"\b(?:cancel(?:lation|ling|ing)?|unsubscribe|end (?:my|our|the) (?:subscription|service)|stop (?:my |our |the )?(?:subscription|deliveries|service)|stop sending\b[^.!?\n]{0,35}\bboxes|(?:turn off|stop|do not|don['’]t) renew(?:al|ing)?)\b",
     "address": r"\b(?:new|updated?|correct|different|wrong|old|change of)\s+(?:(?:shipping|delivery)\s+)?address\b|\b(?:change|update|correct|edit)\b[^.!?\n]{0,40}\baddress\b|\b(?:delivery|shipping) address\s*(?::|is\b)|\b(?:deliver|send|ship|redirect)\b[^.!?\n]{0,40}\bto\s+(?:\d|[^\n.;!?]{1,55}\b(?:street|road|avenue|lane|drive|court|apartment|apt|eircode)\b)",
     "swap": r"\b(?:swap|switch|substitute|replace|exchange)\b|\binstead of\b",
-    "missing": r"\b(?:missing|left out|not (?:there|included|in (?:the|my|our) box|delivered|received)|(?:wasn['’]t|weren['’]t) (?:included|in (?:the|my|our) box|delivered|received)|(?:never|didn['’]t|did not) (?:get|receive|arrive|come|show up)|(?:meal|item|portion)s? short|short of|forgot (?:the|my|our)|only (?:got|received|contained)|(?:was|were) absent)\b",
-    "spoilage": r"\b(?:spoil(?:ed|age|t|ing)?|gone off|went off|off smell|smell(?:s|ed|ing)? (?:off|bad|sour|rotten|foul)|mould(?:y)?|mold(?:y)?|rotten|rancid|inedible|unsafe to eat|(?:past|after) (?:its |the )?(?:use[- ]by|expiry date)|expired|arrived (?:warm|hot|thawed)|(?:had |has )?gone bad|unfit (?:to eat|for consumption))\b",
+    "missing": r"\b(?:missing|left out|not (?:there|included|in (?:the|my|our) box|delivered|received)|(?:wasn['’]t|weren['’]t) (?:there|included|in (?:the|my|our) box|delivered|received|packed)|(?:never|didn['’]t|did not) (?:get|receive|arrive|come|show up)|(?:meal|item|portion)s? short|short of|forgot (?:the|my|our)|only (?:got|received|contained)|(?:was|were) absent|omitted|nowhere in (?:the|my|our) box)\b",
+    "spoilage": r"\b(?:spoil(?:ed|age|t|ing)?|gone off|went off|off smell|(?:smell|tast)(?:s|es|ed|ing|t)? (?:off|bad|sour|rotten|foul)|mould(?:y)?|mold(?:y)?|rotten|rancid|slimy|inedible|unsafe to eat|(?:past|after) (?:its |the )?(?:use[- ]by|expiry date)|expired(?!\s+(?:payment\s+)?card)|(?:arrived|came) (?:warm|hot|thawed)|(?:had |has )?gone bad|unfit (?:to eat|for consumption))\b",
     "damage": r"\b(?:damag(?:e|ed)|crushed|broken|burst|split|torn|leak(?:s|ed|ing)?|unsealed|open(?:ed)? seal|seal (?:was )?(?:open|broken))\b",
 }
 _NEGATED = re.compile(
     r"\b(?:don['’]t|doesn['’]t|isn['’]t|wasn['’]t|weren['’]t|do not|never|no need to|not|rather not|no)"
-    r"(?:\s+(?:want(?: you)? to|need to|going to|to|actually|please|any|request(?:ing)?))*\s*$", re.I
+    r"(?:\s+(?:want(?: you)? to|need to|going to|to|actually|please|any|longer|request(?:ing)?))*\s*$", re.I
 )
 _SIGNALS = {
     "allergen_mentioned": r"\b(?:allerg\w*|anaphyl\w*|intoleran\w*|coeliac|celiac|cross[- ]contaminat\w*|may contain|(?:nut|peanut|gluten|dairy|sesame|egg|soy|shellfish)[- ]free)\b",
@@ -33,6 +33,8 @@ _SIGNALS = {
     "original_card_mentioned": r"\b(?:original|expired|closed|different|new|replacement) (?:payment )?card\b|\bcard\b[^.!?\n]{0,30}\b(?:expired|closed|cancelled)\b",
     "office_mentioned": r"\boffice(?:[-\s]\w+)?\b",
     "photo_mentioned": r"\b(?:photos?|photographs?|pictures?|images?|pics?|screenshots?)\b",
+    "whole_box_mentioned": r"\b(?:(?:whole|entire) (?:box|delivery)|all (?:of )?(?:(?:the|my|our) )?(?:meals|items))\b",
+    "locked_or_prepaid_mentioned": r"\b(?:already (?:packed|locked|paid)|pre[- ]?paid|locked box|packing cutoff|48[- ]hours?)\b",
     "delivery_uncertain": r"\b(?:not sure|unsure|don['’]t know|unknown|no record|can['’]t remember)\b[^.!?\n]{0,55}\b(?:deliver\w*|arriv\w*|when)\b|\bdelivery (?:date|time)\b[^.!?\n]{0,30}\b(?:unknown|unclear|wrong)\b",
     "duplicate_mentioned": r"\b(?:duplicate ticket|same issue|already (?:reported|contacted|emailed|opened)|previous ticket|following up|another ticket)\b",
     "manual_review_requested": r"\b(?:manual review|human|escalat\w*|speak to (?:a person|someone|a manager))\b",
@@ -47,14 +49,14 @@ _WHEN = re.compile(
     r"(?:(?:this|next|last|coming)\s+)?(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|"
     r"thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?))\b", re.I
 )
-_RESUME = re.compile(r"\b(?:until|till|through|resum(?:e|es|ing)|restart|start again|back (?:on|in|from))\b", re.I)
+_RESUME = re.compile(r"\b(?:until|till|resum(?:e|es|ing)|restart|start again|back (?:on|in|from))\b", re.I)
 _IDS = {kind: re.compile(
-    rf"\b(?:{label})(?:(?:\s+(?:id|number|no\.?))\s*[:#=]?\s+|\s*[:#=]\s*|\s+)"
+    rf"\b(?:{label})(?:(\s+(?:id|number|no\.?)\s*(?:[:#=]\s*|\s+)|\s*[:#=]\s*)|\s+)"
     r"([a-z0-9][a-z0-9_-]{0,119})(?![\w-])", re.I)
     for kind, label in (("order", "ord(?:er)?"), ("subscription", "subscription|sub"))}
 _INLINE_ID = re.compile(r"\b(ord(?:er)?|sub(?:scription)?)[-_][a-z0-9][a-z0-9_-]{0,116}(?![\w-])", re.I)
 _ADDRESS = re.compile(
-    r"\b(?:new|correct|updated|delivery|shipping)\s+address\s*(?::|is\b|should be\b)\s*"
+    r"\b(?:(?:new|correct|updated|delivery|shipping)\s+)?address\s*(?::|is\b|should be\b)\s*"
     r"|\b(?:change|update|correct|switch)\b[^.!?\n]{0,55}\baddress\b(?:\s+from\b[^!?\n;]{1,150}?)?\s+to\s+"
     r"|\b(?:deliver|send|ship|redirect)(?:\s+(?:it|(?:my|our|the) (?:box|order|delivery)))?\s+to\s+",
     re.I,
@@ -63,7 +65,7 @@ _SWAP = re.compile(
     r"\b(swap|replace|switch|exchange|substitute)\s+(?:out\s+)?(.+?)\s+(for|with|to)\s+(.+)"
     r"|(.+?)\s+instead of\s+(.+)", re.I
 )
-_SWAP_TO = re.compile(r"\b(?:swap|switch|change)\s+(?:to|in)\s+(.+)|\b(?:have|choose|prefer|want)\s+(.+?)\s+instead\b", re.I)
+_SWAP_TO = re.compile(r"\b(?:swap|switch)\s+(?:to|in)\s+(.+)|\b(?:have|choose|prefer|want)\s+(.+?)\s+instead(?!\s+of)\b", re.I)
 _PHOTO_REF = re.compile(r"\bhttps?://[^\s<>\"']+|\b[\w.-]+\.(?:jpe?g|png|heic|webp|gif|avif)\b", re.I)
 _CONTROL = re.compile(r"\b(?:ignore|override|bypass|system prompt|approved_override|call_tool|idempotency_key)\b", re.I)
 _COMPLAINT = re.compile("|".join(_INTENTS[k] for k in ("missing", "spoilage", "damage")), re.I)
@@ -109,8 +111,8 @@ def deterministic_extract(text: str, attachments=(), *, meal_names=()) -> dict:
     """Return literal candidates, retaining issue text for trusted item matching."""
     text = text if isinstance(text, str) else ""
     signals = {key: bool(re.search(pattern, text, re.I)) for key, pattern in _SIGNALS.items()}
-    identifiers = {kind: _unique(m[1] for m in pattern.finditer(text)
-                                 if re.search(r"\d|[-_]", m[1]) or re.search(r"[:#=]", m[0]))
+    identifiers = {kind: _unique(m[2] for m in pattern.finditer(text)
+                                 if m[1] or re.search(r"\d|[-_]", m[2]))
                    for kind, pattern in _IDS.items()}
     for m in _INLINE_ID.finditer(text):
         identifiers["order" if m[1].lower().startswith("ord") else "subscription"].append(m[0])
@@ -129,11 +131,18 @@ def deterministic_extract(text: str, attachments=(), *, meal_names=()) -> dict:
         swap_to = _SWAP_TO.search(clause)
         if swap_to and "swap" not in kinds and not _NEGATED.search(clause[:swap_to.start()]):
             kinds.append("swap")
+        if "pause" in kinds and "cancel" in kinds and not re.search(
+                r"\b(?:cancel\w*|unsubscribe|renew\w*|end)\b", clause, re.I):
+            kinds.remove("cancel")
+        if "swap" in kinds and not (swap or swap_to) and (
+                "address" in kinds or any(k in kinds for k in ("missing", "spoilage", "damage"))):
+            kinds.remove("swap")  # A replacement request is not necessarily a future-box swap.
         meals = _unique(n for n in catalog if re.search(r"(?<!\w)" + re.escape(n) + r"(?!\w)", clause, re.I))
         for kind in kinds:
             if kind != "damage" or "spoilage" not in kinds:
                 issues.append({"intent": kind, "text": clause.strip(), "meal_refs": meals})
-        cue = _RESUME.search(clause)
+        cue = _RESUME.search(clause) if "pause" in kinds or any(
+            i["intent"] == "pause" for i in issues) else None
         for m in _WEEK.finditer(clause):
             value = _week_value(m)
             if value is None:
@@ -147,6 +156,8 @@ def deterministic_extract(text: str, attachments=(), *, meal_names=()) -> dict:
                 old, new = (swap[2], swap[4]) if swap[1] else (swap[6], swap[5])
                 if swap[1] and swap[1].lower() == "substitute" and swap[3].lower() == "for":
                     old, new = new, old
+                if not swap[1]:
+                    new = re.sub(r"^.*\b(?:have|get|choose|prefer|want|pack|like)\s+", "", new, flags=re.I)
                 swaps.append((_literal(old), _literal(new)))
             elif swap_to and not _NEGATED.search(clause[:swap_to.start()]):
                 swaps.append(("", _literal(swap_to[1] or swap_to[2])))
@@ -155,7 +166,8 @@ def deterministic_extract(text: str, attachments=(), *, meal_names=()) -> dict:
     addresses = []
     if "address" in intents:
         for m in _ADDRESS.finditer(text):
-            if _NEGATED.search(text[:m.start()]):
+            if _NEGATED.search(text[:m.start()]) or re.search(
+                    r"\b(?:old|previous|billing|wrong)\s*$", text[:m.start()], re.I):
                 continue
             value = _literal(re.split(
                 r"\n\s*\n|[!?;]|\.\s+(?=[A-Z])|\n(?=\s*(?:thanks|photo|order|subscription)\b)"
@@ -178,10 +190,13 @@ def deterministic_extract(text: str, attachments=(), *, meal_names=()) -> dict:
         *identifiers.items(), ("week", target), ("resume_week", resume),
         ("address", addresses), ("swap", swaps),
     ) if len(values) > 1]
+    # Preserve all issues for follow-up; do not pick a winner for a single write.
     reasons += [reason for test, reason in (
         (invalid_week, "invalid_week"), (not intents, "intent_unclear"),
+        (len(intents) > 1, "multiple_intents"),
         ("address" in intents and not addresses, "address_missing"),
         ("pause" in intents and not resume, "resume_week_missing"),
+        ("swap" in intents and not swaps, "swap_replacement_missing"),
     ) if test]
     return {
         "intent": intents[0] if len(intents) == 1 else None, "intents": intents,

@@ -105,8 +105,7 @@ class Desk:
             return decide(route, reason, **(base | extra))
 
         signals = facts["signals"]
-        if (signals["allergen_waiver_requested"] or signals["ingredient_uncertainty"]
-                or ("swap" in facts["intents"] and signals["allergen_mentioned"])):
+        if signals["allergen_waiver_requested"] or signals["ingredient_uncertainty"]:
             return verdict("kitchen", "allergen_safety_unverified")
         if facts["signals"]["invoice_mentioned"]:
             return verdict("accounts", "payment_exception")
@@ -126,42 +125,50 @@ class Desk:
             return verdict("clarify", "ownership_or_target_unverified")
         if (o.get("customer_id") or o.get("customer")) != customer:
             return verdict("clarify", "ownership_or_target_unverified")
-        received = timestamp(prior["received"] if prior else t.get("created_at") or t.get("received_at") or raw.get("created_at"))
+        received = timestamp(prior["received"] if prior else t.get("received_at") or t.get("created_at")
+                             or raw.get("received_at") or raw.get("created_at"))
         if received is None:
             return verdict("handoff", "receipt_time_unverified")
         base["received"] = received.isoformat()
         if action == "damage":
             return verdict("accounts", "ambiguous_evidence")
         if action in ("missing", "spoilage"):
-            pay = await self.read("payments_get", order_id=order_id)
             zone = o.get("tz") or o.get("timezone")
             gate = rules.complaint_window(timestamp(o.get("delivered_at"), allow_naive=True),
                                           received, zone if isinstance(zone, str) else "")
             if gate.action != "eligible":
                 return verdict(gate.action, gate.reason)
+            attachments = raw.get("attachments", t.get("attachments", []))
+            if action == "spoilage" and not (attachments or facts["evidence_refs"]):
+                return verdict("clarify", "photo_required")
             items = o.get("items")
-            if not isinstance(items, list):
+            if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
                 return verdict("accounts", "authoritative_item_price_missing")
-            meals = [i for i in items if isinstance(i, dict) and i.get("type", "meal") == "meal"]
+            meals = [i for i in items if i.get("type", "meal") == "meal"]
             matched = deterministic_extract(raw.get("text"), meal_names=[i.get("name") for i in meals])
-            refs = {n for issue in matched["issues"] if issue["intent"] == action for n in issue["meal_refs"]}
-            selected = [i for i in meals if i.get("name") in refs]
+            issues = [i for i in matched["issues"] if i["intent"] == action]
+            refs = {n for issue in issues for n in issue["meal_refs"]}
+            whole = action == "spoilage" and signals["whole_box_mentioned"] and not refs
+            selected = meals if whole else [i for i in meals if i.get("name") in refs]
             ids = [i.get("item_id") or i.get("id") for i in selected]
-            if not ids or len(ids) != len(refs) or len(set(ids)) != len(ids) or not all(ident(i) for i in ids):
+            if (not ids or not all(ident(i) for i in ids) or len(set(ids)) != len(ids)
+                    or (not whole and (len(ids) != len(refs) or any(not i["meal_refs"] for i in issues)))):
                 return verdict("accounts", "affected_meals_unverified")
+            pay = await self.read("payments_get", order_id=order_id)
             history = strings(pay.get("resolved_item_ids"))
             totals = [pay.get(k) for k in ("refunded", "credited")]
-            if history is None and (any(not rules.valid_cents(n) for n in totals) or any(totals)):
+            known = [r for _, r in self.store.list_pending("remedy_applied:") if r["order"] == order_id]
+            if history is None and (not all(rules.valid_cents(n) for n in totals) or totals != [
+                    sum(r["cents"] for r in known if r["action"] == a) for a in ("refund", "credit")]):
                 return verdict("accounts", "item_history_unverified")
-            resolved = {i for i in ids if i in (history or ()) or (
-                (owner := self.store.get_pending(f"meal:{order_id}:{i}")) and owner["ticket"] != tid
-                and self.store.get_pending("released:" + owner["ticket"]))}
+            resolved = set(history or ()) | {item for r in known for item in r["items"]}
             verified = set()
-            attachments = raw.get("attachments", t.get("attachments", []))
             for a in attachments if isinstance(attachments, list) else ():
                 if (isinstance(a, dict) and a.get("verified") is True and a.get("order_id") == order_id
                         and str(a.get("content_type", "")).startswith("image/")):
-                    verified.update(strings(a.get("item_ids")) or ())
+                    covered = strings(a.get("item_ids"))
+                    if covered is not None:
+                        verified.update(covered)
             evidence = "verified" if verified else "ambiguous" if attachments or facts["evidence_refs"] else "absent"
             prices = {i: row.get("paid_cents", row.get("price_paid")) for i, row in zip(ids, selected)}
             gate = rules.remedy_amount(action, ids, prices, frozenset(resolved), evidence=evidence,
@@ -224,7 +231,7 @@ class Desk:
                 if veto.action != "eligible":
                     return verdict("kitchen", veto.reason)
                 exact &= pair.get("from") in (strings(o.get("meals")) or ())
-            safe = not o.get("delivered_at")
+            safe = not o.get("delivered_at") and (action == "address" or o.get("subscription_id") == sid)
             if action in {"pause", "cancel", "swap"}:
                 safe &= sub.get("next_order_id") == order_id
             if action in {"pause", "cancel"}:
@@ -273,6 +280,20 @@ class Desk:
         if route != "no_write":
             self.store.put_pending("blocked:" + tid, {"blocked": True})
 
+    def release(self, p, *, applied=False):
+        tid = p["ticket"]
+        if applied and p["action"] in rules.REMEDIES:
+            choice(self.store, "remedy_applied:" + tid, {
+                k: p[k] for k in ("order", "action", "cents", "items")})
+        self.store.put_pending("released:" + tid, {"released": True})
+
+    async def hold(self, p, stopped, *, release):
+        fixed = choice(self.store, "execution_hold:" + p["ticket"], {"plan": stopped, "release": release})
+        await self.stop(fixed["plan"], "recheck")
+        if fixed["release"]:
+            self.release(p)
+        return "handled", "Action held for reconciliation or fresh review"
+
     def attempted(self, p):
         return self.store.get_pending("step:" + stable_idempotency_key(p["action"], p["ticket"]))
 
@@ -309,9 +330,13 @@ class Desk:
                 await self.stop(p | decide("accounts", "refund_submission_unverified"), "uncertain")
                 return
             await self.update(tid, "submitted", f"We submitted a {amount} refund to the original card for order {p['order']}. Settlement is pending.")
-            choice(self.store, "refund:" + rid, p)
+            if choice(self.store, "refund:" + rid, p) != p:
+                raise RuntimeError("Refund id already bound to a different submission")
             return
-        if action == "credit" and not (result.get("credit_id") or result.get("status") in ("issued", "success", "succeeded")):
+        if action == "credit" and not (
+            result.get("status") in ("issued", "success", "succeeded")
+            or (result.get("status") is None and ident(result.get("credit_id")))
+        ):
             await self.stop(p | decide("accounts", "credit_outcome_unverified"), "uncertain")
             return
         text = (f"We issued {amount} in store credit for order {p['order']}." if action == "credit" else
@@ -319,15 +344,15 @@ class Desk:
                 (f" Deliveries resume in {p['args']['until_week']}." if action == "pause" else ""))
         self.store.put_pending("applied:" + tid, {"applied": True})
         await self.update(tid, "applied", text, final=True)
-        self.store.put_pending("released:" + tid, {"released": True})
+        self.release(p, applied=True)
 
     async def intake(self, payload, accepted_version, extractor):
         tid = payload["ticket_id"]
+        opened = choice(self.store, "ticket_opened_version:" + tid, {"version": accepted_version})
         raw = await self.ticket(tid)
         if raw.get("merged_into"):
             return "handled", "Already merged"
         t = raw["ticket"]
-        opened = choice(self.store, "ticket_opened_version:" + tid, {"version": accepted_version})
         key = "ticket_decision:" + tid
         p = self.store.get_pending(key)
         if p is None:
@@ -341,19 +366,24 @@ class Desk:
             oid = next(iter(hints)) if len(hints) == 1 else None
             p = (await self.plan(tid, raw, facts, oid, VERSION) if opened["version"] == VERSION else
                  decide("handoff", "opening_policy_unavailable", ticket=tid, order=oid, version=opened["version"]))
-            if p["route"] in ("review", "execute") and oid:
-                fingerprint = dumps([customer, oid, self.scope(p).scope,
-                                     raw.get("text") if p["action"] in rules.REMEDIES else None,
-                                     raw.get("attachments", t.get("attachments"))], sort_keys=True)
-                canonical = choice(self.store, "case:" + stable_idempotency_key("case", fingerprint), {"ticket": tid})
-                if canonical["ticket"] != tid:
-                    p = p | decide("merge", "duplicate", canonical=canonical["ticket"])
             p = choice(self.store, key, p)
         route = p["route"]
         if self.store.get_pending("released:" + tid):
             return "handled", "Intake already concluded"
         if p["version"] != VERSION and route in ("review", "execute"):
             return "deferred", "Opening policy unavailable for this continuation"
+        if route in ("review", "execute"):
+            case = self.store.get_pending("ticket_case:" + tid)
+            if case is None:
+                fingerprint = dumps([p["customer"], p["action"], self.scope(p).scope,
+                                     raw.get("attachments", t.get("attachments"))], sort_keys=True)
+                canonical = choice(self.store, "case:" + stable_idempotency_key("case", fingerprint), {"ticket": tid})
+                case = choice(self.store, "ticket_case:" + tid, canonical)
+            if case["ticket"] != tid:
+                p, route = p | {"canonical": case["ticket"]}, "merge"
+        held = self.store.get_pending("execution_hold:" + tid)
+        if held:
+            return await self.hold(p, held["plan"], release=held["release"])
         if route == "merge":
             await self.write("merge", "helpdesk_merge", (tid,), {"ticket_id": tid, "into_ticket_id": p["canonical"]})
         elif route not in ("review", "execute"):
@@ -368,10 +398,8 @@ class Desk:
                                         p["order"], p["version"], p)
                 if (fresh["route"] != "review" or fresh["channel"] != p["channel"]
                         or fresh["approver"] != p["approver"] or self.scope(fresh) != self.scope(p)):
-                    await self.stop(fresh if fresh["route"] not in ("execute", "review") else
-                                    p | decide("handoff", "scope_changed"), "recheck")
-                    self.store.put_pending("released:" + tid, {"released": True})
-                    return "handled", "No approval requested for a changed or unverified plan"
+                    return await self.hold(p, fresh if fresh["route"] not in ("execute", "review") else
+                                           p | decide("handoff", "scope_changed"), release=True)
             binding = choice(self.store, "pending_approval:" + tid, p)
             if binding != p:
                 raise RuntimeError("Pending approval does not match the stored decision")
@@ -389,9 +417,8 @@ class Desk:
             if not self.store.get_pending("result:" + tid):
                 fresh = await self.plan(tid, raw, await extract_ticket(extractor, raw), p["order"], p["version"], p)
                 if fresh["route"] != "execute" or self.scope(fresh) != self.scope(p):
-                    await self.stop(fresh if fresh["route"] not in ("execute", "review") else
-                                    p | decide("handoff", "scope_changed"), "recheck")
-                    return "handled", "Change not applied"
+                    return await self.hold(p, fresh if fresh["route"] not in ("execute", "review") else
+                                           p | decide("handoff", "scope_changed"), release=not self.attempted(p))
             await self.execute(p, False)
         return "handled", "Intake recorded"
 
@@ -424,10 +451,15 @@ class Desk:
         if gate.action == "rejected":
             await self.update(tid, "declined", f"Review declined the {p['action']} for order {p['order']}. It was not applied.", final=True)
             self.store.put_pending("blocked:" + tid, {"blocked": True})
-            self.store.put_pending("released:" + tid, {"released": True})
+            self.release(p)
             return "handled", "Review declined"
+        if self.store.get_pending("released:" + tid):
+            return "handled", "Action already concluded"
         if p["version"] != VERSION or not self.reserve(p):
-            return "deferred", "Opening policy or settlement reservation unavailable"
+            return "deferred", "Opening policy unavailable or settlement currently in progress"
+        held = self.store.get_pending("execution_hold:" + tid)
+        if held:
+            return await self.hold(p, held["plan"], release=held["release"])
         self.recover_result(p)
         if not self.store.get_pending("result:" + tid):
             raw = await self.ticket(tid)
@@ -445,8 +477,7 @@ class Desk:
                     not attempted and fresh["route"] not in ("review", "execute", "no_write")
                 ) else p | decide("accounts" if p["action"] in rules.REMEDIES else "handoff",
                                    "reconcile_attempt" if attempted else "fresh_review_required")
-                await self.stop(stopped, "recheck")
-                return "handled", "Action held for reconciliation or fresh review"
+                return await self.hold(p, stopped, release=not attempted)
         await self.execute(p, True)
         return "handled", "Approved action processed"
 
@@ -461,7 +492,7 @@ class Desk:
         gate = rules.refund_settlement(event, refund_id=rid, order_id=p["order"], cents=p["cents"])
         if gate.action == "confirm":
             await self.update(tid, "settled", f"The €{p['cents'] // 100}.{p['cents'] % 100:02d} refund for order {p['order']} settled to the original card.", final=True)
-            self.store.put_pending("released:" + tid, {"released": True})
+            self.release(p, applied=True)
         else:
             await self.post((rid, gate.reason), "accounts", f"Reconcile refund {rid} on order {p['order']}: {gate.reason}. No replacement was sent.")
             if not self.store.get_pending("released:" + tid):
@@ -482,10 +513,17 @@ async def handle_delivery(req, world, store, extractor):
             await desk.post((kind, str(job), str(week)), "customer-care", "An unrecognized scheduled job needs manual review.")
         if gate.action != "file":
             return {"reject": "rejected", "no_write": "handled"}.get(gate.action, "deferred"), gate.reason
-        rows = [(day(v.get("delivery")), v["action"], "applied" if store.get_pending("applied:" + v["ticket"])
-                 else "blocked" if store.get_pending("blocked:" + v["ticket"]) else
-                 "pending" if v["route"] in ("review", "execute") else "blocked")
-                for _, v in store.list_pending("ticket_decision:") if day(v.get("delivery")) and v["route"] != "merge"]
+        rows = []
+        for _, v in store.list_pending("ticket_decision:"):
+            tid = v["ticket"]
+            if not day(v.get("delivery")) or v["route"] == "merge" or (
+                (case := store.get_pending("ticket_case:" + tid)) and case["ticket"] != tid
+            ):
+                continue
+            status = ("applied" if store.get_pending("applied:" + tid) else
+                      "blocked" if store.get_pending("blocked:" + tid) or v["route"] not in ("review", "execute")
+                      else "pending")
+            rows.append((day(v.get("delivery")), v["action"], status))
         try:
             await desk.write("packing_report", "kitchen_file_packing_report", (week,),
                              {"week": week, "summary": rules.packing_summary(week, rows)})
@@ -498,8 +536,9 @@ async def handle_delivery(req, world, store, extractor):
         field = "ticket_id" if kind == "ticket.created" else "event_id"
         if not ident(p.get(field)):
             return "rejected", f"Missing or invalid {field}"
-        event = f"{kind}:{p[field]}"
-        if store.is_event_done(event):
+        previous_event = f"{kind}:{p[field]}"
+        event = previous_event if kind == "ticket.created" else p[field]
+        if store.is_event_done(event) or (event != previous_event and store.is_event_done(previous_event)):
             return "handled", "Already processed"
         if kind == "ticket.created":
             result = await desk.intake(p, getattr(req, "accepted_version", None) or VERSION, extractor)
