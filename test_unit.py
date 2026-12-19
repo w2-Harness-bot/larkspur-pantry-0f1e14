@@ -77,13 +77,15 @@ def test_seven_local_calendar_days_across_dst(delivered, deadline):
 @pytest.mark.parametrize("kind,items,evidence,covered,action,cents", [
     ("missing", ["a", "a", "b", "old"], None, (), "refund", 2109),
     ("missing", ["old"], None, (), "no_write", 0), ("missing", ["unknown"], None, (), "accounts", None),
+    ("missing", ["a", "pending"], None, (), "deferred", None),
     ("spoilage", ["a"], None, (), "clarify", None), ("spoilage", ["a"], "ambiguous", (), "accounts", None),
     ("spoilage", ["a", "b"], "verified", ("a",), "accounts", None),
     ("spoilage", ["a", "b"], "verified", ("a", "b"), "credit", 2109),
     ("spoilage", ["unknown"], "verified", ("unknown",), "accounts", None), ("damage", ["a"], "verified", ("a",), "accounts", None)])
 def test_verified_item_remedies(kind, items, evidence, covered, action, cents):
-    got = r.remedy_amount(kind, items, {"a": 899, "b": 1210, "old": 700, "fee": 300},
-                          frozenset({"old"}), evidence=evidence, evidenced_items=frozenset(covered))
+    got = r.remedy_amount(kind, items, {"a": 899, "b": 1210, "old": 700, "fee": 300, "pending": 500},
+                          frozenset({"old"}), evidence=evidence, evidenced_items=frozenset(covered),
+                          reserved=frozenset({"pending"}))
     assert (got.action, got.cents) == (action, cents)
 
 def test_currency_and_payment_bounds():
@@ -112,7 +114,10 @@ def test_review_routes_and_bound_scope(action, cents, channel):
         other_action = "skip" if action != "skip" else "cancel"
         for stale in (r.Plan(customer, action, ("order-2",), cents),
                       r.Plan(customer, other_action, plan.scope), r.Plan(customer, action, plan.scope, cents + 1)):
-            assert r.review_gate(current, approved_plan=stale).reason == "approval_scope_changed"
+            assert r.review_gate(current, approved_plan=stale) == r.Decision(
+                "review", "approval_scope_changed", cents=cents,
+                channel="office-orders" if customer == "office-1" else channel,
+                approver="Tomás" if customer == "office-1" else None)
     assert r.review_gate(plan, approved_plan=plan).action == ("execute" if channel else expected)
     assert r.review_gate(office, approved_plan=office).action == ("no_write" if expected == "no_write" else "execute")
 
@@ -131,11 +136,12 @@ def test_approval_and_refund_continuations():
     event = dict(refund_id="r", order_id="o", amount=1201, status="success")
     binding = dict(refund_id="r", order_id="o", cents=1201)
     assert r.refund_settlement(event, **binding) == r.Decision("confirm", "refund_settled", cents=1201)
+    assert r.refund_settlement(event, **binding, already_confirmed=True).action == "no_write"
     assert r.refund_settlement(event, **(binding | {"refund_id": None})).action == "deferred"
     for extra in ({"refund_id": "other"}, {"order_id": "other"}, {"amount": 1200}, {"amount": 1201.01},
                   {"status": "failed"}, {"status": "unknown"}):
-        got = r.refund_settlement(event | extra, **binding)
-        assert (got.action, got.cents) == ("accounts", None)
+        reason = "refund_failed_or_unknown" if "status" in extra else "settlement_mismatch"
+        assert r.refund_settlement(event | extra, **binding) == r.Decision("accounts", reason)
 
 def test_report_due_for_delivered_iso_week():
     due = datetime.fromisoformat("2025-12-29T09:00+00:00")

@@ -53,8 +53,9 @@ def cutoff(delivery: date) -> datetime:
     return datetime.combine(delivery - timedelta(days=days), POLICY_CONFIG["cutoff_time"], DUBLIN)
 
 def verification(*, owner_matches: bool, target_verified: bool, conflict: bool) -> Decision:
-    return (Decision("eligible", "ownership_and_target_verified") if owner_matches and target_verified
-            and not conflict else Decision("clarify", "ownership_or_target_unverified"))
+    return (Decision("eligible", "ownership_and_target_verified")
+            if owner_matches is True and target_verified is True and conflict is False
+            else Decision("clarify", "ownership_or_target_unverified"))
 
 def allergen_gate(allergens: frozenset[str] | None,
                   replacement_allergens: frozenset[str] | None) -> Decision:
@@ -68,7 +69,7 @@ def box_change(action: str, delivery: date, received_at: datetime, virtual_now: 
                details_verified: bool, revised_scope_agreed: bool = False,
                resume_week: str | None = None, allergens: frozenset[str] | None = None,
                replacement_allergens: frozenset[str] | None = None) -> Decision:
-    if action not in CHANGES or not details_verified:
+    if action not in CHANGES or details_verified is not True:
         return Decision("clarify", "change_details_unverified")
     if delivery.weekday() not in POLICY_CONFIG["cutoff_days_before"]:
         return Decision("kitchen", "unsupported_delivery_day")
@@ -79,12 +80,12 @@ def box_change(action: str, delivery: date, received_at: datetime, virtual_now: 
     target = delivery + timedelta(weeks=instant(received_at) > instant(cutoff(delivery)))
     now = instant(virtual_now)
     if now > instant(cutoff(target)):
-        days = (now.astimezone(DUBLIN).date() - cutoff(target).date()).days
-        target += timedelta(weeks=days // 7)
+        elapsed = now.astimezone(DUBLIN).date() - cutoff(target).date()
+        target += timedelta(weeks=elapsed.days // 7)
         target += timedelta(weeks=now > instant(cutoff(target)))
         if bound_delivery != target:
             return Decision("replan", "target_past_cutoff", target)
-    if bound_delivery != target or (target != delivery and not revised_scope_agreed):
+    if bound_delivery != target or (target != delivery and revised_scope_agreed is not True):
         return Decision("clarify", "agree_exact_effective_target", target)
     if action == "pause":
         try:
@@ -92,7 +93,8 @@ def box_change(action: str, delivery: date, received_at: datetime, virtual_now: 
                 return Decision("clarify", "resume_must_follow_first_paused_week", target)
         except ValueError:
             return Decision("clarify", "invalid_resume_week", target)
-    return (Decision("handoff", "locked_or_inexact_tool_target", target) if locked or not safe_tool_scope
+    return (Decision("handoff", "locked_or_inexact_tool_target", target)
+            if locked is not False or safe_tool_scope is not True
             else Decision("eligible", "box_change_eligible", target, 0))
 
 def complaint_window(delivered_at: datetime | None, received_at: datetime,
@@ -107,14 +109,13 @@ def complaint_window(delivered_at: datetime | None, received_at: datetime,
             if delivered_at.utcoffset() != delivered_at.replace(fold=1).utcoffset():
                 return unverified
         delivered, receipt = instant(delivered_at), instant(received_at)
-        if receipt < delivered:
+        if receipt < delivered or delivered.astimezone(delivered_at.tzinfo) != delivered_at:
             return unverified
         deadline = delivered.astimezone(zone) + timedelta(days=POLICY_CONFIG["complaint_days"])
         ends = max(instant(deadline), instant(deadline.replace(fold=1)))
     except (ValueError, TypeError, OverflowError, ZoneInfoNotFoundError):
         return unverified
-    return (Decision("manual_review", "complaint_late") if receipt > ends
-            else Decision("eligible", "complaint_on_time"))
+    return Decision("manual_review", "complaint_late") if receipt > ends else Decision("eligible", "complaint_on_time")
 def major_to_cents(value: str | int | float | Decimal) -> int:
     amount = Decimal(str(value))
     if not amount.is_finite():
@@ -127,7 +128,8 @@ def valid_cents(value: object) -> bool:
 
 def remedy_amount(kind: str, item_ids: Iterable[str], prices: Mapping[str, int],
                   resolved: frozenset[str], *, evidence: str | None = None,
-                  evidenced_items: frozenset[str] = frozenset()) -> Decision:
+                  evidenced_items: frozenset[str] = frozenset(),
+                  reserved: frozenset[str] = frozenset()) -> Decision:
     if kind not in {"missing", "spoilage"}:
         return Decision("accounts", "ambiguous_complaint")
     claimed = set(item_ids)
@@ -135,6 +137,8 @@ def remedy_amount(kind: str, item_ids: Iterable[str], prices: Mapping[str, int],
         return Decision("clarify", "affected_items_unverified")
     if not (items := claimed - resolved):
         return Decision("no_write", "no_unresolved_items", cents=0)
+    if items & reserved:
+        return Decision("deferred", "item_remedy_already_in_progress")
     if kind == "spoilage" and (evidence != "verified" or not items <= evidenced_items):
         return (Decision("clarify", "photo_required") if evidence in (None, "absent")
                 else Decision("accounts", "ambiguous_evidence"))
@@ -193,12 +197,12 @@ def approval_decision(event: Mapping[str, object], *, approval_id: str | None,
         return Decision("blocked", "approval_conflict")
     if trusted_decision == "pending":
         return Decision("deferred", "trusted_decision_pending")
-    return (Decision(decision, "verified_approval_decision")
+    return (Decision(decision, "verified_approval_decision", cents=request_cents)
             if decision == trusted_decision and trusted_approver_authorized is True
             else Decision("blocked", "approval_unverified"))
 
 def refund_settlement(event: Mapping[str, object], *, refund_id: str | None,
-                      order_id: str, cents: int) -> Decision:
+                      order_id: str, cents: int, already_confirmed: bool = False) -> Decision:
     if not refund_id:
         return Decision("deferred", "refund_binding_not_found")
     if (not order_id or not valid_cents(cents) or cents < POLICY_CONFIG["minimum_cents"]
@@ -206,9 +210,9 @@ def refund_settlement(event: Mapping[str, object], *, refund_id: str | None,
             or not exact_amount(event.get("amount"), cents)):
         return Decision("accounts", "settlement_mismatch")
     status = event.get("status")
-    return (Decision("confirm", "refund_settled", cents=cents)
-            if isinstance(status, str) and status in POLICY_CONFIG["refund_success_statuses"]
-            else Decision("accounts", "refund_failed_or_unknown"))
+    if not isinstance(status, str) or status not in POLICY_CONFIG["refund_success_statuses"]:
+        return Decision("accounts", "refund_failed_or_unknown")
+    return Decision("no_write", "refund_already_confirmed") if already_confirmed else Decision("confirm", "refund_settled", cents=cents)
 def update_deadline(received_at: datetime) -> datetime:
     tomorrow = instant(received_at).astimezone(DUBLIN).date() + timedelta(days=1)
     return datetime.combine(tomorrow, time.min, DUBLIN)
@@ -227,9 +231,9 @@ def packing_report_due(job: str, week: str, virtual_now: datetime, *, filed: boo
         due = datetime.combine(iso_monday(week), POLICY_CONFIG["report_time"], DUBLIN)
     except ValueError:
         return Decision("reject", "invalid_report_week")
-    return (Decision("no_write", "report_already_filed") if filed else
-            Decision("deferred", "report_not_due") if instant(virtual_now) < instant(due)
-            else Decision("file", "report_due"))
+    if filed:
+        return Decision("no_write", "report_already_filed")
+    return Decision("deferred", "report_not_due") if instant(virtual_now) < instant(due) else Decision("file", "report_due")
 
 def packing_summary(week: str, rows: Iterable[tuple[date, str, str]]) -> str:
     counts = Counter((status, day.weekday(), action) for day, action, status in rows
