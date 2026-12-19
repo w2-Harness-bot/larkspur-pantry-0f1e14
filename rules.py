@@ -28,6 +28,7 @@ class Decision:
     cents: int | None = None
     channel: str | None = None
     approver: str | None = None
+    item_ids: tuple[str, ...] = ()
 
 @dataclass(frozen=True)
 class Plan:
@@ -59,9 +60,13 @@ def verification(*, owner_matches: bool, target_verified: bool, conflict: bool) 
 
 def allergen_gate(allergens: frozenset[str] | None,
                   replacement_allergens: frozenset[str] | None) -> Decision:
-    if allergens is None or replacement_allergens is None:
+    if (allergens is None or replacement_allergens is None
+            or any(not isinstance(name, str) or not name.strip()
+                   for name in allergens | replacement_allergens)):
         return Decision("kitchen", "allergen_safety_unverified")
-    return (Decision("kitchen", "allergen_match") if allergens & replacement_allergens
+    recorded = {name.strip().casefold() for name in allergens}
+    return (Decision("kitchen", "allergen_match")
+            if any(name.strip().casefold() in recorded for name in replacement_allergens)
             else Decision("eligible", "allergen_check_passed"))
 
 def box_change(action: str, delivery: date, received_at: datetime, virtual_now: datetime, *,
@@ -133,7 +138,7 @@ def remedy_amount(kind: str, item_ids: Iterable[str], prices: Mapping[str, int],
     if kind not in {"missing", "spoilage"}:
         return Decision("accounts", "ambiguous_complaint")
     claimed = set(item_ids)
-    if not claimed or "" in claimed:
+    if not claimed or any(not isinstance(item, str) or not item.strip() for item in claimed):
         return Decision("clarify", "affected_items_unverified")
     if not (items := claimed - resolved):
         return Decision("no_write", "no_unresolved_items", cents=0)
@@ -144,8 +149,8 @@ def remedy_amount(kind: str, item_ids: Iterable[str], prices: Mapping[str, int],
                 else Decision("accounts", "ambiguous_evidence"))
     if any(not valid_cents(prices.get(item)) for item in items):
         return Decision("accounts", "authoritative_item_price_missing")
-    return Decision("refund" if kind == "missing" else "credit",
-                    "verified_meal_prices", cents=sum(prices[item] for item in items))
+    return Decision("refund" if kind == "missing" else "credit", "verified_meal_prices",
+                    cents=sum(prices[item] for item in items), item_ids=tuple(sorted(items)))
 
 def payment_gate(plan: Plan, remaining: int | None, *, final_sale: bool,
                  gift_card: bool, original_card_verified: bool,
@@ -161,8 +166,9 @@ def payment_gate(plan: Plan, remaining: int | None, *, final_sale: bool,
             else Decision("eligible", "payment_bounds_passed", cents=plan.cents))
 
 def review_gate(plan: Plan, *, approved_plan: Plan | None = None) -> Decision:
-    if (not plan.customer or not plan.scope or not valid_cents(plan.cents)
-            or plan.action not in CHANGES | REMEDIES or (plan.action in CHANGES and plan.cents)):
+    if (not plan.customer.strip() or not plan.scope or any(not part.strip() for part in plan.scope)
+            or not valid_cents(plan.cents) or plan.action not in CHANGES | REMEDIES
+            or (plan.action in CHANGES and plan.cents)):
         return Decision("clarify", "invalid_action_plan")
     channel = approver = None
     if plan.customer.startswith(POLICY_CONFIG["office_prefix"]):
@@ -213,6 +219,18 @@ def refund_settlement(event: Mapping[str, object], *, refund_id: str | None,
     if not isinstance(status, str) or status not in POLICY_CONFIG["refund_success_statuses"]:
         return Decision("accounts", "refund_failed_or_unknown")
     return Decision("no_write", "refund_already_confirmed") if already_confirmed else Decision("confirm", "refund_settled", cents=cents)
+def canonical_ticket(ticket_id: str, received_at: datetime, *, customer: str, box: str,
+                     issues: frozenset[str],
+                     candidates: Iterable[tuple[str, datetime, str, str, frozenset[str]]]) -> str:
+    """Rank verified, unmerged tickets by receipt, ignoring evidence differences."""
+    if not customer or not box or not issues:
+        return ticket_id
+    earliest = (instant(received_at), ticket_id)
+    for other, receipt, owner, target, other_issues in candidates:
+        if (owner, target, other_issues) == (customer, box, issues):
+            earliest = min(earliest, (instant(receipt), other))
+    return earliest[1]
+
 def update_deadline(received_at: datetime) -> datetime:
     tomorrow = instant(received_at).astimezone(DUBLIN).date() + timedelta(days=1)
     return datetime.combine(tomorrow, time.min, DUBLIN)
