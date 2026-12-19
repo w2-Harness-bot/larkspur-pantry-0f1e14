@@ -1,6 +1,5 @@
 from datetime import date, datetime
 from json import dumps
-from zoneinfo import ZoneInfo
 
 import rules
 from extractor import deterministic_extract, extract_ticket
@@ -33,7 +32,7 @@ def ident(x):
     return isinstance(x, str) and 0 < len(x) <= 200 and bool(x.strip())
 
 
-def timestamp(x, zone=None):
+def timestamp(x, *, allow_naive=False):
     if isinstance(x, str):
         try:
             x = datetime.fromisoformat(x.replace("Z", "+00:00"))
@@ -41,7 +40,7 @@ def timestamp(x, zone=None):
             return None
     if not isinstance(x, datetime):
         return None
-    return x if x.utcoffset() is not None else x.replace(tzinfo=zone) if zone else None
+    return x if x.utcoffset() is not None or allow_naive else None
 
 
 def day(x):
@@ -60,8 +59,8 @@ def choice(store, key, data):
     return data if claimed else existing
 
 
-def decide(action, reason, **data):
-    return dict(route=action, reason=reason, **data)
+def decide(route, reason, /, **data):
+    return dict(route=route, reason=reason, **data)
 
 
 class Desk:
@@ -105,7 +104,9 @@ class Desk:
         def verdict(route, reason, **extra):
             return decide(route, reason, **(base | extra))
 
-        if any(facts["signals"][s] for s in ("allergen_waiver_requested", "ingredient_uncertainty")):
+        signals = facts["signals"]
+        if (signals["allergen_waiver_requested"] or signals["ingredient_uncertainty"]
+                or ("swap" in facts["intents"] and signals["allergen_mentioned"])):
             return verdict("kitchen", "allergen_safety_unverified")
         if facts["signals"]["invoice_mentioned"]:
             return verdict("accounts", "payment_exception")
@@ -133,11 +134,9 @@ class Desk:
             return verdict("accounts", "ambiguous_evidence")
         if action in ("missing", "spoilage"):
             pay = await self.read("payments_get", order_id=order_id)
-            try:
-                zone = ZoneInfo(o.get("tz") or o.get("timezone"))
-            except (KeyError, TypeError, ValueError):
-                zone = None
-            gate = rules.complaint_window(timestamp(o.get("delivered_at"), zone), received, zone.key if zone else None)
+            zone = o.get("tz") or o.get("timezone")
+            gate = rules.complaint_window(timestamp(o.get("delivered_at"), allow_naive=True),
+                                          received, zone if isinstance(zone, str) else "")
             if gate.action != "eligible":
                 return verdict(gate.action, gate.reason)
             items = o.get("items")
@@ -219,9 +218,11 @@ class Desk:
                 safety = dict(allergens=strings(sub.get("allergens")),
                               replacement_allergens=strings(ingredient.get("allergens"))
                               if isinstance(ingredient, dict) and ingredient.get("verified") is True else None)
+                safety = {k: frozenset(a.strip().casefold() for a in v) if v is not None else None
+                          for k, v in safety.items()}
                 veto = rules.allergen_gate(**safety)
-                if veto.action != "eligible" or facts["signals"]["allergen_mentioned"]:
-                    return verdict("kitchen", veto.reason if veto.action != "eligible" else "allergen_concern")
+                if veto.action != "eligible":
+                    return verdict("kitchen", veto.reason)
                 exact &= pair.get("from") in (strings(o.get("meals")) or ())
             safe = not o.get("delivered_at")
             if action in {"pause", "cancel", "swap"}:
@@ -269,7 +270,7 @@ class Desk:
         if p.get("effective"):
             text += f" Delivery under discussion: {p['effective']}."
         await self.update(tid, phase, text, final=route == "no_write")
-        if p.get("delivery"):
+        if route != "no_write":
             self.store.put_pending("blocked:" + tid, {"blocked": True})
 
     def attempted(self, p):
@@ -291,7 +292,13 @@ class Desk:
             ):
                 await self.stop(p | decide("accounts", "overlapping_meal_claim"), "meal-claim")
                 return
-            result = await self.write(action, TOOLS[action], (tid,), p["args"], approved)
+            try:
+                result = await self.write(action, TOOLS[action], (tid,), p["args"], approved)
+            except RuntimeError as exc:
+                if action not in rules.REMEDIES or "exceeds_remaining" not in str(exc):
+                    raise
+                await self.stop(p | decide("accounts", "exceeds_remaining"), "payment-refused")
+                return
             self.store.put_pending(key, {"answer": result})
         else:
             result = result["answer"]
@@ -343,6 +350,10 @@ class Desk:
                     p = p | decide("merge", "duplicate", canonical=canonical["ticket"])
             p = choice(self.store, key, p)
         route = p["route"]
+        if self.store.get_pending("released:" + tid):
+            return "handled", "Intake already concluded"
+        if p["version"] != VERSION and route in ("review", "execute"):
+            return "deferred", "Opening policy unavailable for this continuation"
         if route == "merge":
             await self.write("merge", "helpdesk_merge", (tid,), {"ticket_id": tid, "into_ticket_id": p["canonical"]})
         elif route not in ("review", "execute"):
@@ -397,6 +408,8 @@ class Desk:
                       and (not p.get("approver") or by == p["approver"]))
         if "amount" in trusted:
             authorized &= rules.exact_amount(trusted["amount"], p["cents"])
+        if "approval_id" in trusted:
+            authorized &= trusted["approval_id"] == aid
         flag = event.get("approved")
         normalized = True if flag is True or flag in ("true", "approved") else False if flag is False or flag == "false" else None
         gate = rules.approval_decision(event | {"approved": normalized}, approval_id=aid,
@@ -428,9 +441,11 @@ class Desk:
             uncertain_payment = (attempted and p["action"] in rules.REMEDIES
                                  and (not baseline or fresh.get("balance") != baseline["balance"]))
             if not same or uncertain_payment:
-                await self.stop(fresh if fresh["route"] == "kitchen" else p | decide(
-                    "accounts" if p["action"] in rules.REMEDIES else "handoff",
-                    "reconcile_attempt" if attempted else "fresh_review_required"), "recheck")
+                stopped = fresh if fresh["route"] == "kitchen" or (
+                    not attempted and fresh["route"] not in ("review", "execute", "no_write")
+                ) else p | decide("accounts" if p["action"] in rules.REMEDIES else "handoff",
+                                   "reconcile_attempt" if attempted else "fresh_review_required")
+                await self.stop(stopped, "recheck")
                 return "handled", "Action held for reconciliation or fresh review"
         await self.execute(p, True)
         return "handled", "Approved action processed"
@@ -471,8 +486,13 @@ async def handle_delivery(req, world, store, extractor):
                  else "blocked" if store.get_pending("blocked:" + v["ticket"]) else
                  "pending" if v["route"] in ("review", "execute") else "blocked")
                 for _, v in store.list_pending("ticket_decision:") if day(v.get("delivery")) and v["route"] != "merge"]
-        await desk.write("packing_report", "kitchen_file_packing_report", (week,),
-                         {"week": week, "summary": rules.packing_summary(week, rows)})
+        try:
+            await desk.write("packing_report", "kitchen_file_packing_report", (week,),
+                             {"week": week, "summary": rules.packing_summary(week, rows)})
+        except RuntimeError as exc:
+            if "temporarily_unavailable" not in str(exc):
+                raise
+            return "deferred", "Packing report service temporarily unavailable"
         result = "handled", "Packing report filed"
     elif kind in ("ticket.created", "approval.decided", "refund.settled"):
         field = "ticket_id" if kind == "ticket.created" else "event_id"

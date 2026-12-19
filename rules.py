@@ -45,7 +45,7 @@ def instant(value: datetime) -> datetime:
         raise ValueError("timestamp must include an offset")
     return value.astimezone(UTC)
 
-def iso_monday(week: str) -> date:
+def iso_monday(week: str | None) -> date:
     if not isinstance(week, str) or not re.fullmatch(r"[0-9]{4}-W[0-9]{2}", week):
         raise ValueError("expected YYYY-Www")
     return date.fromisocalendar(int(week[:4]), int(week[6:]), 1)
@@ -72,7 +72,6 @@ def allergen_gate(allergens: frozenset[str] | None,
         return Decision("kitchen", "allergen_match")
     return Decision("eligible", "allergen_check_passed")
 
-
 def box_change(action: str, delivery: date, received_at: datetime, virtual_now: datetime, *,
                bound_delivery: date, locked: bool, safe_tool_scope: bool,
                details_verified: bool, revised_scope_agreed: bool = False,
@@ -90,8 +89,13 @@ def box_change(action: str, delivery: date, received_at: datetime, virtual_now: 
     target = delivery
     if instant(received_at) > instant(cutoff(delivery)):
         target += timedelta(weeks=1)
-    if instant(virtual_now) > instant(cutoff(target)):
-        return Decision("replan", "target_past_cutoff", target)
+    now = instant(virtual_now)
+    if now > instant(cutoff(target)):
+        days = (now.astimezone(DUBLIN).date() - cutoff(target).date()).days
+        proposed = target + timedelta(weeks=days // 7)
+        if now > instant(cutoff(proposed)):
+            proposed += timedelta(weeks=1)
+        return Decision("replan", "target_past_cutoff", proposed)
     if bound_delivery != target or (target != delivery and not revised_scope_agreed):
         return Decision("clarify", "agree_exact_effective_target", target)
     if action == "pause":
@@ -105,21 +109,28 @@ def box_change(action: str, delivery: date, received_at: datetime, virtual_now: 
         return Decision("handoff", "locked_or_inexact_tool_target", target)
     return Decision("eligible", "box_change_eligible", target, 0)
 
-
 def complaint_window(delivered_at: datetime | None, received_at: datetime,
                      order_zone: str) -> Decision:
     try:
         zone = ZoneInfo(order_zone)
-        if delivered_at is None or instant(received_at) < instant(delivered_at):
+        if not isinstance(delivered_at, datetime):
+            raise ValueError("missing delivery time")
+        if delivered_at.utcoffset() is None:
+            first = delivered_at.replace(tzinfo=zone, fold=0)
+            second = first.replace(fold=1)
+            if first.utcoffset() != second.utcoffset():
+                raise ValueError("ambiguous or nonexistent local delivery time")
+            delivered_at = first
+        receipt = instant(received_at)
+        if receipt < instant(delivered_at):
             return Decision("clarify", "delivery_time_unverified")
-        local = delivered_at.astimezone(zone)
+        local = instant(delivered_at).astimezone(zone)
         deadline = local + timedelta(days=POLICY_CONFIG["complaint_days"])
-        if instant(received_at) > instant(deadline):
+        if receipt > instant(deadline):
             return Decision("manual_review", "complaint_late")
     except (ValueError, TypeError, ZoneInfoNotFoundError):
         return Decision("clarify", "delivery_time_unverified")
     return Decision("eligible", "complaint_on_time")
-
 
 def major_to_cents(value: str | int | float | Decimal) -> int:
     amount = Decimal(str(value))
@@ -129,17 +140,18 @@ def major_to_cents(value: str | int | float | Decimal) -> int:
         ctx.prec = max(3, amount.adjusted() + 4)
         return int(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP).scaleb(2))
 
-
 def valid_cents(value: object) -> bool:
     return type(value) is int and value >= 0
-
 
 def remedy_amount(kind: str, item_ids: Iterable[str], prices: Mapping[str, int],
                   resolved: frozenset[str], *, evidence: str | None = None,
                   evidenced_items: frozenset[str] = frozenset()) -> Decision:
-    items = set(item_ids) - resolved
     if kind not in {"missing", "spoilage"}:
         return Decision("accounts", "ambiguous_complaint")
+    claimed = set(item_ids)
+    if not claimed:
+        return Decision("clarify", "affected_items_unverified")
+    items = claimed - resolved
     if not items:
         return Decision("no_write", "no_unresolved_items", cents=0)
     if kind == "spoilage":
@@ -151,7 +163,6 @@ def remedy_amount(kind: str, item_ids: Iterable[str], prices: Mapping[str, int],
         return Decision("accounts", "authoritative_item_price_missing")
     return Decision("refund" if kind == "missing" else "credit",
                     "verified_meal_prices", cents=sum(prices[item] for item in items))
-
 
 def payment_gate(plan: Plan, remaining: int | None, *, final_sale: bool,
                  gift_card: bool, original_card_verified: bool,
@@ -167,7 +178,6 @@ def payment_gate(plan: Plan, remaining: int | None, *, final_sale: bool,
         return Decision("accounts", "exceeds_remaining")
     return Decision("eligible", "payment_bounds_passed", cents=plan.cents)
 
-
 def review_gate(plan: Plan, *, approved_plan: Plan | None = None) -> Decision:
     """Call only after eligibility checks. approved_plan must come from verified approval."""
     if (not plan.customer or not plan.scope or not valid_cents(plan.cents)
@@ -180,7 +190,7 @@ def review_gate(plan: Plan, *, approved_plan: Plan | None = None) -> Decision:
         channel = POLICY_CONFIG["accounts_channel"]
     elif plan.action in POLICY_CONFIG["service_review"]:
         channel = POLICY_CONFIG["service_channel"]
-    if channel and approved_plan != plan:
+    if channel and (approved_plan != plan or not valid_cents(approved_plan.cents)):
         return Decision("review", "approval_required", cents=plan.cents, channel=channel,
                         approver=approver)
     if plan.action in REMEDIES and not plan.cents:
@@ -188,8 +198,10 @@ def review_gate(plan: Plan, *, approved_plan: Plan | None = None) -> Decision:
     return Decision("execute", "review_gate_passed", cents=plan.cents)
 
 def exact_amount(value: object, expected_cents: int) -> bool:
-    return (valid_cents(expected_cents) and type(value) in (int, float, Decimal)
-            and Decimal(str(value)).is_finite() and Decimal(str(value)) == expected_cents)
+    if not valid_cents(expected_cents) or type(value) not in (int, float, Decimal):
+        return False
+    amount = Decimal(str(value))
+    return amount.is_finite() and amount == expected_cents
 
 def approval_decision(event: Mapping[str, object], *, approval_id: str | None,
                       request_cents: int, trusted_decision: str,
@@ -239,7 +251,6 @@ def packing_report_due(job: str, week: str, virtual_now: datetime, *, filed: boo
     return Decision("no_write", "report_already_filed") if filed else Decision("file", "report_due")
 
 def packing_summary(week: str, rows: Iterable[tuple[date, str, str]]) -> str:
-    # One row per durable action; applied rows must be verified by the caller.
     counts = Counter((status, day.weekday(), action) for day, action, status in rows
                      if iso_week(day) == week and action in CHANGES
                      and status in ("applied", "pending", "blocked"))
@@ -247,3 +258,10 @@ def packing_summary(week: str, rows: Iterable[tuple[date, str, str]]) -> str:
     return "\n".join(f"{status}: " + (", ".join(
         f"{names[day]} {action} {count}" for (state, day, action), count in sorted(counts.items())
         if state == status) or "none") for status in ("applied", "pending", "blocked"))
+
+def decide(rule: str, /, **facts) -> Decision:
+    """Keep the rule selector separate from the action contained in its facts."""
+    gates = {gate.__name__: gate for gate in (
+        verification, allergen_gate, box_change, complaint_window, remedy_amount,
+        payment_gate, review_gate, approval_decision, refund_settlement, packing_report_due)}
+    return gates[rule](**facts)
