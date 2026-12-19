@@ -1,0 +1,15 @@
+{
+  "issue_id": "0001",
+  "title": "new_product: Larkspur Pantry v1",
+  "body": "Order: larkspur-order-1\nRun: 01a28eb2-5938-7084-b4cd-d7a07dc92e93\n\nSummary:\nLarkspur Pantry's box desk resolves skip, pause, cancellation, address, meal swap, missing-item and spoiled-item tickets in the helpdesk, orders, subscriptions, kitchen and payments systems. It protects packed boxes and allergens, routes reviews, and reconciles refunds through settlement.\n\nRules count: 16\nDelivery kinds: ticket.created, schedule.packing_report, approval.decided, refund.settled\n",
+  "status": "open",
+  "labels": [
+    "new_product",
+    "v1"
+  ],
+  "run_id": "01a28eb2-5938-7084-b4cd-d7a07dc92e93",
+  "order_id": "larkspur-order-1",
+  "created_at": "2026-12-19T14:30:43.972730+00:00",
+  "closed_at": null,
+  "commit_sha": null
+}

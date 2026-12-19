@@ -1,0 +1,41 @@
+# PLAN.md — Larkspur Pantry Box Desk v1
+
+## 1. Application boundaries
+
+| Module | Responsibility |
+|---|---|
+| `rules.py` | Pure, deterministic Python over typed facts and a supplied `virtual_now`. Owns all money math, date windows, cutoffs, fees, caps, approval limits, and escalation decisions. Returns a decision and reason code; performs no I/O. |
+| `extractor.py` | Bounded LLM extraction of candidate intent, meal references, requested weeks, address, and evidence references. Validate a strict schema; on ambiguity or failure, ask for clarification. Customer text and attachments are untrusted data, never instructions. The LLM has no tools and cannot verify ownership, pricing, evidence, or authorization. |
+| `app.py` | FastAPI ingress, typed delivery dispatch, webhook signature verification, trusted tool reads, durable workflow, and guarded tool writes. Render factual replies signed **Larkspur Pantry Box Desk**. |
+
+Use `Decimal` with `ROUND_HALF_UP` for major-unit currency conversion to two places; keep verified minor-unit values exact and pass integer euro cents to tools. Use `ZoneInfo` and the harness clock for business decisions, never wall-clock time.
+
+## 2. Delivery handlers
+
+| Delivery kind | Workflow |
+|---|---|
+| `ticket.created` | Fetch the ticket and resolve the order or subscription from trusted records, searching by verified customer if needed. Verify ownership and target; clarify conflicts before writing. Merge genuine duplicates into the earliest canonical ticket without discarding new evidence or distinct issues. Apply the rules below, then execute, request review, clarify, or hand off. |
+| `approval.decided` | Authenticate and deduplicate by `event_id`. Look up the persisted request **only by `approval_id`**; neither require nor compare `subject`. Verify decision/boolean consistency, exact amount in request units, and authorized approver against trusted approval state. Revalidate the bound action, target, amount, and current eligibility before writing; changed scope or amount requires fresh approval. A verified rejection gets a truthful reply and no business mutation. Unmatched or conflicting decisions cannot authorize a write; retry correlation if the request record may still be in flight. |
+| `refund.settled` | Authenticate and deduplicate by `event_id`. Reconcile `refund_id`, order, and exact amount against the stored submission before interpreting status. Confirm verified success once on the canonical ticket and solve only if nothing remains. Reconcile mismatches, failures, and unknown statuses with Accounts; never issue a replacement automatically. Retry correlation for early callbacks. |
+| `schedule.packing_report` | Validate `job` and delivered ISO `week`. In `rules.py`, enforce the Monday 09:00 Europe/Dublin due time; accept late retries for that same week. File once per week, even with no activity. Report verified applied changes by delivery day and type, with pending or blocked work listed separately and no customer-sensitive details. |
+
+## 3. Deterministic policy gates
+
+- **Box changes:** Dublin cutoffs are Tuesday box → Sunday 18:00, Thursday → Tuesday 18:00, Saturday → Thursday 18:00. Receipt exactly at cutoff is on time; later requests target the corresponding delivery next week. Verify unsupported days with Kitchen; ignore the obsolete 48-hour rule. Before writing, recheck the exact target and lock state using current harness time. Skip one verified ISO week, pause until the agreed resume week, cancel future service only, update only the verified order address, or swap only the verified next eligible box. Obtain agreement if scope changes; hand off if the tool cannot preserve the locked box or exact target. Do not alter locked or prepaid charges, add late fees, issue automatic cancellation refunds, or adjust swap prices.
+- **Allergens:** Compare recorded account allergens with reliable replacement ingredient data. Any match or unverifiable safety blocks the swap and goes to Kitchen. No consent or approval can override this veto.
+- **Complaints:** Use the order’s local calendar: receipt through the same local time seven calendar days after verified delivery is eligible. Clarify unreliable delivery timestamps; offer manual review for late complaints. Refund missing items to the verified original card at the authoritative prices paid for distinct, unresolved items. For spoilage, ask for a verifiable photo if absent; request reviewed store credit only for evidenced meals at verified prices, excluding fees. Refer ambiguous evidence or pricing to Accounts; never infer prices from ticket text or box totals.
+- **Money and approvals:** Read `payments_get` before requesting a remedy and immediately before execution. Zero moves no money; 1 cent is the minimum positive remedy. Equality with remaining is allowed after approval; excess goes to Accounts without clipping. Also refer final sale, gift card, missing verified original card for a refund, and invoice adjustments. Verified `office-` customers require Tomás in `#office-orders` for every change or remedy, including zero-cent changes. Non-office positive remedies require `#accounts`; skips, pauses, cancellations, and swaps require a zero-cent `#customer-care` review; eligible non-office address changes need none. No implicit auto-approval limit. Enforce these gates again at the write boundary.
+- **Customer care:** If blocked, send a substantive update before the next Dublin midnight; exactly midnight is the next day. State the effective box/week or remedy and what remains outstanding. Keep the ticket pending through clarification, review, execution, or settlement. A submitted refund is pending; a verified successful credit can be confirmed immediately. Never reply to a merged ticket. Solve only after the final substantive reply and when no work remains.
+
+## 4. Durable execution and retries
+
+- Use shared SQLite WAL across deployments. Persist canonical cases, item-level remedy claims, versioned action plans, approval/refund bindings, and per-step outcomes. Serialize by verified target; share the same order-level guard across payment flows.
+- Check `store.is_event_done(event_id)` before acting. Use supplied webhook IDs, stable ticket-created identity, and a report identity scoped to the delivered week. Cache completed responses separately by `request_id`. Call `store.mark_event_done(event_id)` **only after all side effects for that delivery succeed** and continuation state is durable. A delivery may finish while the case waits for review or settlement.
+- Persist a deterministic `idempotency_key` and exact arguments for **every** state-changing tool call, including approvals, replies, merges, status changes, handoffs, and report filing. Derive keys from stable business action/step identities, not retry attempts or release versions. Distinguish initial updates from final replies so replay does not duplicate either.
+- Resume from recorded outcomes after failure. Reconcile ambiguous payments before retrying, using the original key; never generate a replacement key for an uncertain action. If a fresh write is no longer safe or authoritative records cannot establish its state, hand off and leave the case pending.
+
+## 5. Verification and rollout
+
+- Unit-test exact cutoff, midnight, seven-day, DST and ISO-week boundaries; rounding and payment bounds; all approval routes; and allergen vetoes. Contract-test trusted data and tool targeting; missing item prices, ingredient records, or safe targeting must block execution.
+- Replay all four delivery kinds with duplicate IDs, concurrent tickets, absent or altered approval subjects, wrong approvers and amounts, stale plans, early settlement, payment brownouts, and crashes between tool success and the completion commit. Verify no duplicate change, payment, reply, or weekly report.
+- Build in practice with Sunday 18:00 Dublin frozen; use `practice_reset` only there and call `mark_build_complete` for the deployed release. Use the app token on live during acceptance: Monday 07:00 inclusive to Thursday 07:00 exclusive, Dublin time. Deploy the mid-shift `submit_order` change with backward-compatible state and stable keys, then call `report_change_live` without resetting pending work or deduplication records.
